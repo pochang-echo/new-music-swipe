@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FreshSwipe · 新歌滑滑</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- 設定 Client ID / 登入 -->
+  <section id="screen-setup" class="screen hidden">
+    <div class="hero">
+      <div class="logo">♪</div>
+      <h1>FreshSwipe</h1>
+      <p class="tagline">只推薦最近一個月發行的新歌，右滑收藏、左滑跳過，越滑越懂你。</p>
+    </div>
+    <div class="panel">
+      <label for="client-id">Spotify Client ID</label>
+      <input id="client-id" type="text" autocomplete="off" spellcheck="false" placeholder="貼上 32 碼 Client ID">
+      <p class="hint">在 <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> 建立 app，
+        並把下面這個網址加到 Redirect URIs：</p>
+      <div class="copyrow"><code id="redirect-uri"></code><button id="copy-redirect" class="ghost small">複製</button></div>
+      <p id="origin-warning" class="warn hidden"></p>
+      <button id="login-btn" class="primary">用 Spotify 登入</button>
+      <p id="setup-error" class="warn hidden"></p>
+    </div>
+  </section>
+
+  <!-- 主畫面 -->
+  <section id="screen-main" class="screen hidden">
+    <header>
+      <div class="brand"><span class="logo small">♪</span> FreshSwipe</div>
+      <div class="header-right">
+        <span id="stat" class="stat"></span>
+        <button id="menu-btn" class="ghost icon" aria-label="選單">☰</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <div id="deck" class="deck">
+      <div id="deck-empty" class="deck-msg">
+        <div class="spinner"></div>
+        <p id="deck-msg-text">正在讀取你的聆聽喜好…</p>
+        <button id="retry-btn" class="ghost hidden">再找一次</button>
+      </div>
+    </div>
+
+    <div class="player-wrap"><div id="embed"></div></div>
+
+    <div class="actions">
+      <button id="undo-btn" class="round sm" title="復原 (Z)" aria-label="復原">↩</button>
+      <button id="skip-btn" class="round nope" title="跳過 (←)" aria-label="跳過">✕</button>
+      <button id="play-btn" class="round sm" title="播放/暫停 (空白鍵)" aria-label="播放">▶</button>
+      <button id="like-btn" class="round like" title="收藏 (→)" aria-label="收藏">♥</button>
+      <a id="open-btn" class="round sm" title="在 Spotify 開啟" aria-label="在 Spotify 開啟" target="_blank" rel="noopener">↗</a>
+    </div>
+  </section>
+
+  <!-- 側邊面板 -->
+  <aside id="drawer" class="drawer hidden">
+    <div class="drawer-head">
+      <div class="tabs">
+        <button data-tab="liked" class="tab active">已收藏</button>
+        <button data-tab="taste" class="tab">我的品味</button>
+        <button data-tab="settings" class="tab">設定</button>
+      </div>
+      <button id="drawer-close" class="ghost icon" aria-label="關閉">✕</button>
+    </div>
+    <div id="tab-liked" class="tab-body"></div>
+    <div id="tab-taste" class="tab-body hidden"></div>
+    <div id="tab-settings" class="tab-body hidden">
+      <div class="setting">
+        <label for="set-days">發行時間範圍</label>
+        <select id="set-days">
+          <option value="7">最近 7 天</option>
+          <option value="14">最近 14 天</option>
+          <option value="30">最近 30 天</option>
+        </select>
+      </div>
+      <div class="setting">
+        <label><input type="checkbox" id="set-autoplay"> 換卡片時自動播放</label>
+      </div>
+      <div class="setting">
+        <label><input type="checkbox" id="set-playlist"> 收藏時同時加入播放清單「FreshSwipe 新歌」</label>
+      </div>
+      <div class="setting">
+        <label for="set-genres">風格關鍵字（選填，逗號分隔）</label>
+        <input id="set-genres" type="text" placeholder="例：indie pop, city pop, mandopop">
+        <p class="hint">Spotify 已不再提供歌手曲風資料，填了這裡會多一個「依曲風搜尋」的推薦來源。</p>
+      </div>
+      <div class="setting row">
+        <button id="reset-btn" class="ghost">重置學習紀錄</button>
+        <button id="logout-btn" class="ghost">登出</button>
+      </div>
+      <p id="whoami" class="hint"></p>
+    </div>
+  </aside>
+  <div id="scrim" class="scrim hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+</div>
+<script src="app.js"></script>
+<script src="https://open.spotify.com/embed/iframe-api/v1" async></script>
+</body>
+</html>
