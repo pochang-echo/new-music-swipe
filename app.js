@@ -34,7 +34,7 @@ const store = {
   del(k) { localStorage.removeItem('fs.' + k); },
 };
 
-let settings = Object.assign({ days: 30, autoplay: true, playlist: false, genres: '', fresh: false }, store.get('settings', {}));
+let settings = Object.assign({ days: 30, autoplay: true, playlist: false, genres: '', fresh: false, deviceId: '', deviceName: '' }, store.get('settings', {}));
 /* 品味模型：artists{id:{n,w,l,s,src}}  labels{name:{w,l,s}}  genres{name:{w}}  sources{key:{l,s}} */
 let model = store.get('model', null);
 let seen = store.get('seen', { ids: [], keys: [], albums: [] });
@@ -594,24 +594,46 @@ function showRemote() {
   if (on) $('remote-text').textContent = remote.playing ? `正在 ${remote.device || '你的 Spotify'} 播放` : `已暫停 · ${remote.device || 'Spotify'}`;
 }
 
+/* 決定在哪台裝置播：設定裡指定的那台；沒指定就挑「跟這個瀏覽器同類型」的裝置
+ * （手機上開就播在手機），不會跟著 Spotify 目前使用中的其他裝置跑。 */
+function thisDeviceType() {
+  const ua = navigator.userAgent;
+  if (/iPad|Tablet/i.test(ua)) return 'Tablet';
+  if (/iPhone|iPod|Android.*Mobile|Mobile/i.test(ua)) return 'Smartphone';
+  return 'Computer';
+}
+async function listDevices() {
+  return (await api('/me/player/devices', { quiet: true }))?.devices?.filter((d) => d.id && !d.is_restricted) || [];
+}
+async function pickDevice() {
+  const list = await listDevices();
+  let dev;
+  if (settings.deviceId) dev = list.find((d) => d.id === settings.deviceId) || list.find((d) => d.name === settings.deviceName);
+  else dev = list.find((d) => d.type === thisDeviceType());
+  if (!dev) {
+    const err = new Error('nodevice'); err.nodevice = true;
+    err.hint = settings.deviceId ? `找不到「${settings.deviceName}」` : `找不到這台${thisDeviceType() === 'Computer' ? '電腦' : '手機'}上的 Spotify`;
+    throw err;
+  }
+  remote.device = dev.name || ''; remote.deviceId = dev.id;
+  return dev;
+}
+
 async function playRemote(card) {
   const body = { uris: [card.uri] };
+  const send = () => api('/me/player/play', { method: 'PUT', query: { device_id: remote.deviceId }, body, quiet: true });
   try {
-    try {
-      await api('/me/player/play', { method: 'PUT', body, quiet: true, ...(remote.deviceId ? { query: { device_id: remote.deviceId } } : {}) });
-    } catch (e) {
-      if (e.status !== 404) throw e; // 404 = 沒有使用中的裝置 → 找一台指定
-      const list = (await api('/me/player/devices', { quiet: true }))?.devices?.filter((d) => d.id && !d.is_restricted) || [];
-      if (!list.length) { const err = new Error('nodevice'); err.nodevice = true; throw err; }
-      const dev = list.find((d) => d.is_active) || list.find((d) => d.type === 'Smartphone') || list[0];
-      remote.device = dev.name || ''; remote.deviceId = dev.id;
-      await api('/me/player/play', { method: 'PUT', query: { device_id: dev.id }, body, quiet: true });
+    if (!remote.deviceId) await pickDevice();
+    try { await send(); } catch (e) {
+      if (e.status !== 404) throw e; // 裝置不見了（App 被關掉等）→ 重新找一次
+      remote.deviceId = null;
+      await pickDevice();
+      await send();
     }
     remote.ok = true; remote.playing = true; remote.uri = card.uri;
-    if (!remote.device) api('/me/player/devices', { quiet: true }).then((r) => { remote.device = r?.devices?.find((d) => d.is_active)?.name || ''; showRemote(); }, () => {});
   } catch (e) {
     remote.playing = false;
-    if (e.nodevice) toast('找不到可播放的裝置：請先打開 Spotify App 播一下任何歌，再回來按播放');
+    if (e.nodevice) toast(`${e.hint}：請先打開 Spotify App 播一下任何歌，再回來按播放（也可以到設定改播放裝置）`);
     else if (e.status === 403) { remote.ok = false; toast('這個帳號無法用 App 播放（需要 Premium），改用下方預覽播放器'); }
     else if (e.reason !== 'QUOTA_EXCEEDED') toast('播放失敗：' + e.message);
   }
@@ -687,7 +709,7 @@ function banner(msg) { const b = $('banner'); b.textContent = msg; b.classList.r
 let toastTimer;
 function toast(msg) {
   const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), 2200);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), Math.max(2200, msg.length * 110));
 }
 function setDeckMessage(text, spinning, showRetry = false) {
   const box = $('deck-empty');
@@ -816,6 +838,16 @@ function renderDrawer() {
   $('set-playlist').checked = settings.playlist;
   $('set-genres').value = settings.genres;
   $('set-fresh').checked = settings.fresh;
+  // 播放裝置清單（有播放權限才查）
+  const sel = $('set-device');
+  const fill = (list) => {
+    const opts = [['', '自動：這台裝置']].concat(list.map((d) => [d.id, d.name + (d.is_active ? '（使用中）' : '')]));
+    if (settings.deviceId && !list.some((d) => d.id === settings.deviceId)) opts.push([settings.deviceId, settings.deviceName + '（目前離線）']);
+    sel.innerHTML = opts.map(([v, n]) => `<option value="${esc(v)}">${esc(n)}</option>`).join('');
+    sel.value = settings.deviceId;
+  };
+  fill([]);
+  if (hasPlayScope()) listDevices().then(fill, () => {});
 }
 function saveSettings(restart) {
   store.set('settings', settings);
@@ -853,6 +885,13 @@ function bindUI() {
   $('set-days').onchange = (e) => { settings.days = Number(e.target.value); saveSettings(true); };
   $('set-autoplay').onchange = (e) => { settings.autoplay = e.target.checked; saveSettings(false); };
   $('set-playlist').onchange = (e) => { settings.playlist = e.target.checked; saveSettings(false); };
+  $('set-device').onchange = (e) => {
+    settings.deviceId = e.target.value;
+    settings.deviceName = settings.deviceId ? e.target.selectedOptions[0].textContent.replace(/（.*）$/, '') : '';
+    remote.deviceId = null; // 下次播放重新挑裝置
+    saveSettings(false);
+    if (remote.playing && queue[0]) playRemote(queue[0]);
+  };
   $('set-fresh').onchange = (e) => { settings.fresh = e.target.checked; saveSettings(true); };
   $('set-genres').onchange = (e) => { settings.genres = e.target.value; saveSettings(true); };
   $('logout-btn').onclick = logout;
