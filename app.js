@@ -18,6 +18,7 @@ const API = 'https://api.spotify.com/v1';
 const SCOPES = [
   'user-top-read', 'user-library-read', 'user-library-modify',
   'playlist-modify-private',
+  'user-modify-playback-state', 'user-read-playback-state', // 在你的 Spotify App 上播放整首
 ].join(' ');
 const REDIRECT_URI = location.origin + location.pathname.replace(/index\.html$/, '');
 const DAY = 86400000;
@@ -36,14 +37,15 @@ const store = {
 let settings = Object.assign({ days: 30, autoplay: true, playlist: false, genres: '', fresh: false }, store.get('settings', {}));
 /* 品味模型：artists{id:{n,w,l,s,src}}  labels{name:{w,l,s}}  genres{name:{w}}  sources{key:{l,s}} */
 let model = store.get('model', null);
-let seen = store.get('seen', { ids: [], keys: [] });
+let seen = store.get('seen', { ids: [], keys: [], albums: [] });
 let likedList = store.get('liked', []);
 let albumCache = store.get('albumCache', {}); // `${artistId}|${group}` → {t, items}
-const seenIds = new Set(seen.ids), seenKeys = new Set(seen.keys);
+const seenIds = new Set(seen.ids), seenKeys = new Set(seen.keys), seenAlbums = new Set(seen.albums || []);
+const bestTrackCache = store.get('bestTrack', {}); // albumId → 該專輯最受歡迎曲目的 id
 
 const saveModel = () => store.set('model', model);
 function saveSeen() {
-  store.set('seen', { ids: [...seenIds].slice(-6000), keys: [...seenKeys].slice(-6000) });
+  store.set('seen', { ids: [...seenIds].slice(-6000), keys: [...seenKeys].slice(-6000), albums: [...seenAlbums].slice(-3000) });
 }
 
 /* ───────────── auth (PKCE) ───────────── */
@@ -73,6 +75,7 @@ async function tokenRequest(params) {
   store.set('tokens', {
     access: json.access_token, refresh: json.refresh_token || prev.refresh,
     expires: Date.now() + (json.expires_in || 3600) * 1000,
+    scope: json.scope || prev.scope || '',
   });
   return json.access_token;
 }
@@ -116,7 +119,7 @@ function api(path, opts = {}) {
   return p;
 }
 
-async function apiNow(path, { method = 'GET', query, body } = {}, attempt = 0) {
+async function apiNow(path, { method = 'GET', query, body, quiet } = {}, attempt = 0) {
   if (Date.now() < quotaBlockedUntil) throw new ApiError('quota', 429, 'QUOTA_EXCEEDED');
   const token = await getToken();
   if (!token) { showSetup('登入已過期，請重新登入。'); throw new ApiError('no token', 401); }
@@ -134,18 +137,18 @@ async function apiNow(path, { method = 'GET', query, body } = {}, attempt = 0) {
       throw new ApiError('quota', 429, 'QUOTA_EXCEEDED');
     }
     await sleep(wait * 1000 + 200);
-    return apiNow(path, { method, query, body }, attempt + 1);
+    return apiNow(path, { method, query, body, quiet }, attempt + 1);
   }
   if (res.status === 401 && attempt === 0) {
     const t = store.get('tokens', null);
     if (t) { t.expires = 0; store.set('tokens', t); }
-    return apiNow(path, { method, query, body }, 1);
+    return apiNow(path, { method, query, body, quiet }, 1);
   }
   if (!res.ok) {
     const json = await res.json().catch(() => ({}));
     const msg = json?.error?.message || res.statusText;
-    if (res.status === 403) banner(`Spotify 拒絕了請求（403：${msg}）。請確認這個帳號已加入 app 的 User Management，且 app 擁有者是 Premium。`);
-    throw new ApiError(msg, res.status);
+    if (res.status === 403 && !quiet) banner(`Spotify 拒絕了請求（403：${msg}）。請確認這個帳號已加入 app 的 User Management，且 app 擁有者是 Premium。`);
+    throw new ApiError(msg, res.status, json?.error?.reason);
   }
   if (res.status === 204) return null;
   const text = await res.text();
@@ -368,25 +371,45 @@ function pickGenre() {
   return list[0]?.[0] || null;
 }
 
+/* 一張專輯只出一首：挑最受歡迎的。
+ * Spotify 已不提供 popularity 數字，有該欄位就用；沒有就用搜尋結果的排序（依熱門度/相關度）當依據。 */
+async function bestTrack(al, pool) {
+  if (pool.length < 3) return pool[0];
+  const withPop = pool.filter((t) => typeof t.popularity === 'number');
+  if (withPop.length === pool.length) return withPop.reduce((x, y) => (y.popularity > x.popularity ? y : x));
+  const cached = pool.find((t) => t.id === bestTrackCache[al.id]);
+  if (cached) return cached;
+  const clean = (x) => String(x || '').replace(/["']/g, ' ').trim();
+  const res = await api('/search', { query: { q: `album:"${clean(al.name)}" artist:"${clean(al.artists?.[0]?.name)}"`, type: 'track', limit: 10 } }).catch(softFail);
+  const norm = (x) => String(x || '').toLowerCase().trim();
+  let pick = null;
+  for (const r of res?.tracks?.items || []) {
+    if (!r) continue;
+    pick = pool.find((t) => t.id === r.id) || pool.find((t) => norm(t.name) === norm(r.name));
+    if (pick) break;
+  }
+  pick ||= pool[0];
+  bestTrackCache[al.id] = pick.id;
+  store.set('bestTrack', bestTrackCache);
+  return pick;
+}
+
 /* 專輯 → 曲目卡片 */
 async function resolveAlbums(picks) {
   const cards = [];
   for (let i = 0; i < picks.length; i += 20) {
     const chunk = picks.slice(i, i + 20);
     const res = await api('/albums', { query: { ids: chunk.map((p) => p.album.id).join(',') } });
-    (res?.albums || []).forEach((al, j) => {
-      if (!al) return;
-      const p = chunk[j];
+    const albums = res?.albums || [];
+    for (let j = 0; j < albums.length; j++) {
+      const al = albums[j], p = chunk[j];
+      if (!al) continue;
       let tracks = (al.tracks?.items || []).filter((t) => t && t.id && t.is_playable !== false);
       if (p.focus && p.source === 'collab') tracks = tracks.filter((t) => t.artists.some((a) => a.id === p.focus));
-      if (!tracks.length) return;
+      if (!tracks.length) continue;
       const full = tracks.filter((t) => t.duration_ms >= 90000);
-      const pool = full.length ? full : tracks;
-      const chosen = [pool[0]];
-      // 常聽歌手出整張專輯時多給一首
-      if (al.album_type === 'album' && (p.source === 'artist' || p.source === 'liked') && pool.length > 3) chosen.push(pool[1 + Math.floor(Math.random() * (pool.length - 1))]);
-      for (const t of chosen) cards.push(makeCard(t, al, p));
-    });
+      cards.push(makeCard(await bestTrack(al, full.length ? full : tracks), al, p));
+    }
   }
   return cards;
 }
@@ -425,17 +448,21 @@ async function fillDeck() {
     for (let round = 0; round < 14 && queue.length < 10; round++) {
       const { picks, trackPicks, exhausted } = await collectRound();
       let cards = await resolveAlbums(picks);
+      // 同一張專輯有多首候選時，留最多歌單收錄的那首（其次看 popularity，如果 API 有給）
+      const freq = {};
+      trackPicks.forEach((p) => { freq[p.track.id] = (freq[p.track.id] || 0) + 1; });
+      trackPicks.sort((x, y) => freq[y.track.id] - freq[x.track.id] || (y.track.popularity || 0) - (x.track.popularity || 0));
       cards = cards.concat(trackPicks.map((p) => makeCard(p.track, p.album, p)));
       // 去重：看過的、名稱相同的版本、被靜音的歌手
       cards = cards.filter((c) => {
         const k = dedupeKey(c);
-        if (seenIds.has(c.id) || seenKeys.has(k)) return false;
-        if (queue.some((q) => q.id === c.id || dedupeKey(q) === k)) return false;
+        if (seenIds.has(c.id) || seenKeys.has(k) || seenAlbums.has(c.album.id)) return false;
+        if (queue.some((q) => q.id === c.id || dedupeKey(q) === k || q.album.id === c.album.id)) return false;
         if (c.artists.every((a) => model.artists[a.id] && isMuted(model.artists[a.id]))) return false;
         return true;
       });
       const uniq = []; const ks = new Set();
-      for (const c of cards) { const k = dedupeKey(c); if (!ks.has(k)) { ks.add(k); uniq.push(c); } }
+      for (const c of cards) { const k = dedupeKey(c), ak = 'album:' + c.album.id; if (!ks.has(k) && !ks.has(ak)) { ks.add(k); ks.add(ak); uniq.push(c); } }
       // 已在「已按讚的歌曲」的不推薦
       const fresh = [];
       for (let i = 0; i < uniq.length; i += 40) {
@@ -496,7 +523,7 @@ async function decide(liked) {
   if (!card) return;
   swiped.push({ card, liked });
   if (swiped.length > 30) swiped.shift();
-  seenIds.add(card.id); seenKeys.add(dedupeKey(card));
+  seenIds.add(card.id); seenKeys.add(dedupeKey(card)); seenAlbums.add(card.album.id);
   learn(card, liked);
   if (liked) {
     likedList.unshift({ id: card.id, name: card.name, artists: card.artists.map((a) => a.name).join(', '), thumb: card.album.thumb, at: Date.now() });
@@ -539,7 +566,7 @@ async function undo() {
   if (!last) return;
   const { card, liked } = last;
   learn(card, liked, -1);
-  seenIds.delete(card.id); seenKeys.delete(dedupeKey(card));
+  seenIds.delete(card.id); seenKeys.delete(dedupeKey(card)); seenAlbums.delete(card.album.id);
   if (liked) {
     likedList = likedList.filter((x) => x.id !== card.id);
     store.set('liked', likedList);
@@ -550,21 +577,72 @@ async function undo() {
   render();
 }
 
-/* ───────────── 播放器（Spotify 嵌入式播放器） ───────────── */
+/* ───────────── 播放器 ─────────────
+ * 優先用 Web API 讓歌在你的 Spotify App 上播放整首（需要 Premium，且 App 是開著的）。
+ * 做不到時退回下方的嵌入式播放器（只能播預覽片段，且登入狀態由 Spotify 的 iframe 自己決定）。 */
+const ICON = {
+  play: '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke-linejoin="round"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M8.5 5.5v13M15.5 5.5v13"/></svg>',
+};
+const remote = { ok: null, playing: false, uri: null, device: '' }; // ok: null=還沒試過, true=可用, false=不可用
+const hasPlayScope = () => (store.get('tokens', {}).scope || '').includes('user-modify-playback-state');
+function setPlayIcon(playing) { $('play-btn').innerHTML = playing ? ICON.pause : ICON.play; }
+function showRemote() {
+  const on = remote.ok === true;
+  $('player-wrap').classList.toggle('hidden', on);
+  $('remote-status').classList.toggle('hidden', !on);
+  if (on) $('remote-text').textContent = remote.playing ? `正在 ${remote.device || '你的 Spotify'} 播放` : `已暫停 · ${remote.device || 'Spotify'}`;
+}
+
+async function playRemote(card) {
+  const body = { uris: [card.uri] };
+  try {
+    try {
+      await api('/me/player/play', { method: 'PUT', body, quiet: true, ...(remote.deviceId ? { query: { device_id: remote.deviceId } } : {}) });
+    } catch (e) {
+      if (e.status !== 404) throw e; // 404 = 沒有使用中的裝置 → 找一台指定
+      const list = (await api('/me/player/devices', { quiet: true }))?.devices?.filter((d) => d.id && !d.is_restricted) || [];
+      if (!list.length) { const err = new Error('nodevice'); err.nodevice = true; throw err; }
+      const dev = list.find((d) => d.is_active) || list.find((d) => d.type === 'Smartphone') || list[0];
+      remote.device = dev.name || ''; remote.deviceId = dev.id;
+      await api('/me/player/play', { method: 'PUT', query: { device_id: dev.id }, body, quiet: true });
+    }
+    remote.ok = true; remote.playing = true; remote.uri = card.uri;
+    if (!remote.device) api('/me/player/devices', { quiet: true }).then((r) => { remote.device = r?.devices?.find((d) => d.is_active)?.name || ''; showRemote(); }, () => {});
+  } catch (e) {
+    remote.playing = false;
+    if (e.nodevice) toast('找不到可播放的裝置：請先打開 Spotify App 播一下任何歌，再回來按播放');
+    else if (e.status === 403) { remote.ok = false; toast('這個帳號無法用 App 播放（需要 Premium），改用下方預覽播放器'); }
+    else if (e.reason !== 'QUOTA_EXCEEDED') toast('播放失敗：' + e.message);
+  }
+  setPlayIcon(remote.playing); showRemote();
+}
+async function pauseRemote() {
+  remote.playing = false; setPlayIcon(false); showRemote();
+  await api('/me/player/pause', { method: 'PUT', quiet: true }).catch(() => {});
+}
+
 let embed = null, embedUri = null, userInteracted = false, paused = true;
 window.onSpotifyIframeApiReady = (IFrameAPI) => {
   window.__IFrameAPI = IFrameAPI;
   syncPlayer();
 };
+let remoteTimer;
 function syncPlayer() {
   const top = queue[0];
+  // App 播放中：換卡片就換歌（或沒開自動播放就暫停）；牌堆空了就暫停
+  if (remote.ok && remote.playing && remote.uri !== top?.uri) {
+    clearTimeout(remoteTimer);
+    if (top && settings.autoplay) { remote.uri = top.uri; remoteTimer = setTimeout(() => playRemote(top), 350); }
+    else pauseRemote();
+  }
   if (!top || !window.__IFrameAPI) return;
   if (!embed) {
     if (embed === false) return; // 建立中
     embed = false;
     window.__IFrameAPI.createController($('embed'), { uri: top.uri, width: '100%', height: 80 }, (ctrl) => {
       embed = ctrl; embedUri = top.uri;
-      ctrl.addListener('playback_update', (e) => { paused = !!e.data?.isPaused; $('play-btn').textContent = paused ? '▶' : '⏸'; });
+      ctrl.addListener('playback_update', (e) => { paused = !!e.data?.isPaused; if (remote.ok !== true) setPlayIcon(!paused); });
       syncPlayer();
     });
     return;
@@ -572,10 +650,25 @@ function syncPlayer() {
   if (embedUri !== top.uri) {
     embedUri = top.uri;
     embed.loadUri(top.uri);
-    if (settings.autoplay && userInteracted) setTimeout(() => { try { embed.play(); } catch { /* ignore */ } }, 250);
+    if (remote.ok !== true && settings.autoplay && userInteracted && !paused) setTimeout(() => { try { embed.play(); } catch { /* ignore */ } }, 250);
   }
 }
-function togglePlay() { userInteracted = true; if (embed) embed.togglePlay(); }
+function togglePlay() {
+  userInteracted = true;
+  const top = queue[0];
+  if (!top) return;
+  if (remote.ok !== false) {
+    if (!hasPlayScope()) {
+      // 舊的登入沒有播放權限：問一次要不要重新授權，不要就用預覽播放器
+      if (confirm('要在你的 Spotify App 播放整首歌，需要重新登入授權一次「控制播放」。\n\n按「確定」重新登入；按「取消」改用下方的預覽播放器。')) { login(store.get('clientId', '')); return; }
+      remote.ok = false;
+    } else {
+      if (remote.playing && remote.uri === top.uri) pauseRemote(); else playRemote(top);
+      return;
+    }
+  }
+  if (embed) embed.togglePlay();
+}
 
 /* ───────────── UI ───────────── */
 function showSetup(err) {
@@ -650,7 +743,7 @@ function render() {
   const open = $('open-btn');
   if (top) open.href = `https://open.spotify.com/track/${top.id}`; else open.removeAttribute('href');
   const likes = likedList.length;
-  $('stat').textContent = `♥ ${likes}　待滑 ${queue.length}${filling ? '…' : ''}`;
+  $('stat').textContent = `已收藏 ${likes} · 待滑 ${queue.length}${filling ? '…' : ''}`;
   syncPlayer();
 }
 
@@ -700,7 +793,7 @@ function closeDrawer() { $('drawer').classList.add('hidden'); $('scrim').classLi
 function renderDrawer() {
   $('tab-liked').innerHTML = likedList.length
     ? likedList.map((t) => `<div class="row-item"><img src="${esc(t.thumb)}" alt=""><div class="t"><div>${esc(t.name)}</div><div class="s">${esc(t.artists)}</div></div><a class="ghost small" target="_blank" rel="noopener" href="https://open.spotify.com/track/${esc(t.id)}">開啟</a></div>`).join('')
-    : '<div class="empty">還沒有收藏。<br>右滑或按 ♥ 會直接加入 Spotify 的「已按讚的歌曲」。</div>';
+    : '<div class="empty">還沒有收藏。<br>右滑或按愛心會直接加入 Spotify 的「已按讚的歌曲」。</div>';
 
   const arts = Object.values(model?.artists || {});
   const found = arts.filter((a) => a.l > 0).sort((x, y) => y.w - x.w).slice(0, 30);
@@ -712,9 +805,9 @@ function renderDrawer() {
   const chips = (list, cls = '') => `<div class="chips">${list.map((n) => `<span class="chip ${cls}">${esc(n)}</span>`).join('') || '<span class="hint">（還沒有資料）</span>'}</div>`;
   $('tab-taste').innerHTML = `
     <p class="hint">推薦分數 = 來源基本分 × 該來源的收藏率 + 歌手喜好權重 + 廠牌權重 + 新鮮度。每次滑動都會更新這些權重。</p>
-    <h3>滑出來的新喜好</h3>${chips(found.map((a) => `${a.n} ♥${a.l}`), 'up')}
+    <h3>滑出來的新喜好</h3>${chips(found.map((a) => `${a.n} ×${a.l}`), 'up')}
     <h3>原本就常聽</h3>${chips(top.map((a) => a.n))}
-    <h3>喜歡的廠牌</h3>${chips(labels.map(([n, l]) => `${n} ♥${l.l}`))}
+    <h3>喜歡的廠牌</h3>${chips(labels.map(([n, l]) => `${n} ×${l.l}`))}
     <h3>不再推薦（連續跳過 3 次）</h3>${chips(muted.map((a) => a.n), 'muted')}
     <h3>各推薦來源的收藏率</h3>${chips(srcs.map(([k, s]) => `${srcName[k] || k} ${s.l}/${s.l + s.s}`))}`;
 
@@ -765,7 +858,7 @@ function bindUI() {
   $('logout-btn').onclick = logout;
   $('reset-btn').onclick = () => {
     if (!confirm('要清除學到的喜好與「已看過」紀錄嗎？（Spotify 裡已收藏的歌不會被動到）')) return;
-    for (const k of ['model', 'seen', 'albumCache', 'liked']) store.del(k);
+    for (const k of ['model', 'seen', 'albumCache', 'liked', 'bestTrack']) store.del(k);
     location.reload();
   };
   document.addEventListener('keydown', (e) => {
