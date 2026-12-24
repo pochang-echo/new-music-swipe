@@ -33,7 +33,7 @@ const store = {
   del(k) { localStorage.removeItem('fs.' + k); },
 };
 
-let settings = Object.assign({ days: 30, autoplay: true, playlist: false, genres: '' }, store.get('settings', {}));
+let settings = Object.assign({ days: 30, autoplay: true, playlist: false, genres: '', fresh: false }, store.get('settings', {}));
 /* 品味模型：artists{id:{n,w,l,s,src}}  labels{name:{w,l,s}}  genres{name:{w}}  sources{key:{l,s}} */
 let model = store.get('model', null);
 let seen = store.get('seen', { ids: [], keys: [] });
@@ -209,7 +209,8 @@ function sourceFactor(key) {
 /* ───────────── 候選歌曲產生 ───────────── */
 const queue = [];           // 尚未滑的卡片
 const swiped = [];          // 已滑過（供復原）
-const session = { artistCursor: 0, collabCursor: 0, priority: [], labelsDone: new Set(), genreOffsets: {}, freshOffset: 0, exhausted: false, albumsQueued: new Set() };
+const newSession = () => ({ artistCursor: 0, collabCursor: 0, plCursor: 0, priority: [], plPriority: [], labelsDone: new Set(), playlistsDone: new Set(), genreOffsets: {}, freshOffset: 0, exhausted: false, albumsQueued: new Set() });
+const session = newSession();
 let filling = false;
 
 function cutoffDate() { return new Date(Date.now() - settings.days * DAY).toISOString().slice(0, 10); }
@@ -243,6 +244,14 @@ function saveAlbumCache() {
   const now = Date.now();
   for (const k of Object.keys(albumCache)) if (now - albumCache[k].t > 24 * 3600e3) delete albumCache[k];
   store.set('albumCache', albumCache);
+}
+
+/* 讀別人公開歌單的曲目（取最後 100 首：新加入的歌通常在尾端） */
+async function playlistTracks(id, total) {
+  const res = await api(`/playlists/${id}/items`, { query: { limit: 100, offset: total > 100 ? total - 100 : 0 } }).catch(softFail);
+  if (!res?.items) return null;
+  return res.items.map((it) => (it && !it.is_local ? it.item || it.track : null))
+    .filter((t) => t && t.id && (t.type || 'track') === 'track' && t.album);
 }
 
 /* 每一輪從各來源收集「專輯」→ 之後一次批次取曲目 */
@@ -306,14 +315,47 @@ async function collectRound() {
     }
   }
 
-  // 5) 候選太少時用「全站最近兩週新發行」補
-  if (picks.length + trackPicks.length < 4 && session.freshOffset < 200) {
-    const res = await api('/search', { query: { q: 'tag:new', type: 'album', limit: 10, offset: session.freshOffset } }).catch(softFail);
-    session.freshOffset += 10;
-    for (const al of res?.albums?.items || []) if (al) add(slimAlbum(al), { source: 'fresh', reason: '近兩週新發行' });
+  // 5) 探索：收錄你常聽歌手的歌單裡、最近才發行的歌（跟你口味有交集的歌單才採用）
+  const plArtists = artists.slice(0, 40);
+  let seed = null;
+  while (!seed && session.plPriority.length) { const id = session.plPriority.shift(); if (model.artists[id]) seed = [id, model.artists[id]]; }
+  if (!seed && session.plCursor < plArtists.length) seed = plArtists[session.plCursor++];
+  if (seed) {
+    const [sid, sa] = seed;
+    const res = await api('/search', { query: { q: sa.n, type: 'playlist', limit: 10 } }).catch(softFail);
+    const pls = (res?.playlists?.items || []).filter((pl) => pl?.id && pl.owner?.id !== 'spotify' && !session.playlistsDone.has(pl.id));
+    let used = 0;
+    for (const pl of pls) {
+      if (used >= 2) break;
+      session.playlistsDone.add(pl.id);
+      const total = pl.items?.total ?? pl.tracks?.total ?? 0;
+      if (total && (total < 15 || total > 2000)) continue;
+      const tracks = await playlistTracks(pl.id, total);
+      if (!tracks) continue;
+      used++;
+      const known = new Set(); let hasSeed = false;
+      for (const t of tracks) for (const a of t.artists || []) {
+        const e = model.artists[a.id];
+        if (e && e.w > 0 && !isMuted(e)) known.add(a.id);
+        if (a.id === sid) hasSeed = true;
+      }
+      if (!hasSeed || known.size < 3) continue;
+      const boost = Math.min(known.size, 12) / 12;
+      for (const t of tracks) {
+        if (isFresh(t.album)) trackPicks.push({ track: t, album: t.album, source: 'playlist', boost, reason: `和 <b>${esc(sa.n)}</b> 等 ${known.size} 位你常聽的歌手同歌單` });
+      }
+    }
   }
 
-  const exhausted = session.artistCursor >= artists.length && !session.priority.length && !label && !genre && session.freshOffset >= 200;
+  // 6) (設定裡開啟才用) 其他來源都掃完後，用「全站最近兩週新發行」補
+  const personalDone = session.artistCursor >= artists.length && !session.priority.length && !session.plPriority.length && session.plCursor >= plArtists.length && !label && !genre;
+  if (settings.fresh && personalDone && session.freshOffset < 200) {
+    const res = await api('/search', { query: { q: 'tag:new', type: 'album', limit: 10, offset: session.freshOffset } }).catch(softFail);
+    session.freshOffset += 10;
+    for (const al of res?.albums?.items || []) if (al) add(slimAlbum(al), { source: 'fresh', reason: '近兩週新發行（未個人化）' });
+  }
+
+  const exhausted = personalDone && (!settings.fresh || session.freshOffset >= 200);
   return { picks, trackPicks, exhausted };
 }
 function softFail(e) { if (e.reason === 'QUOTA_EXCEEDED' || e.status === 401) throw e; return null; }
@@ -354,13 +396,13 @@ function makeCard(t, al, p) {
     id: t.id, uri: t.uri || `spotify:track:${t.id}`, name: t.name, explicit: !!t.explicit,
     artists: (t.artists || []).map((a) => ({ id: a.id, name: a.name })),
     album: { id: al.id, name: al.name, type: al.album_type, date: al.release_date, label: al.label || '', image: al.images?.[0]?.url || '', thumb: (al.images?.[al.images.length - 1] || al.images?.[0])?.url || '' },
-    source: p.source, reason: p.reason, genre: p.genre || null,
+    source: p.source, reason: p.reason, genre: p.genre || null, boost: p.boost || 0,
   };
 }
 const dedupeKey = (c) => c.name.toLowerCase().replace(/\s*[\(\[\-–].*$/, '').trim() + '|' + (c.artists[0]?.id || '');
 
 function scoreCard(c) {
-  const base = { artist: 3, liked: 3.2, collab: 2, label: 1.6, genre: 1.6, fresh: 0.6 }[c.source] || 1;
+  const base = { artist: 3, liked: 3.2, playlist: 2.2, collab: 1.6, label: 1.6, genre: 1.6, fresh: 0.4 }[c.source] || 1;
   const maxW = maxArtistW();
   let aff = 0, neg = 0;
   for (const a of c.artists) {
@@ -371,7 +413,7 @@ function scoreCard(c) {
   }
   const lab = model.labels[c.album.label]?.w || 0;
   const age = (Date.now() - Date.parse(c.album.date)) / DAY;
-  return base * sourceFactor(c.source) + aff * 3 + neg + Math.max(-1, Math.min(lab, 2)) * 0.5
+  return base * sourceFactor(c.source) + (c.boost || 0) * 2 + aff * 3 + neg + Math.max(-1, Math.min(lab, 2)) * 0.5
     + Math.max(0, 1 - age / settings.days) * 0.6 + Math.random() * 0.8;
 }
 
@@ -380,7 +422,7 @@ async function fillDeck() {
   filling = true;
   setDeckMessage(queue.length ? null : '正在幫你找最近的新歌…', true);
   try {
-    for (let round = 0; round < 8 && queue.length < 10; round++) {
+    for (let round = 0; round < 14 && queue.length < 10; round++) {
       const { picks, trackPicks, exhausted } = await collectRound();
       let cards = await resolveAlbums(picks);
       cards = cards.concat(trackPicks.map((p) => makeCard(p.track, p.album, p)));
@@ -461,6 +503,7 @@ async function decide(liked) {
     store.set('liked', likedList.slice(0, 500));
     // 剛收藏的歌手排到下一輪最前面去找更多；並讓排隊中的卡片依新偏好重排
     card.artists.forEach((a) => { if (!session.priority.includes(a.id)) session.priority.push(a.id); });
+    if (card.artists[0] && !session.plPriority.includes(card.artists[0].id)) session.plPriority.push(card.artists[0].id);
     session.exhausted = false;
     saveToSpotify(card);
   }
@@ -600,7 +643,7 @@ function render() {
   if (!top) {
     if (filling) setDeckMessage('正在幫你找最近的新歌…', true);
     else if (Date.now() < quotaBlockedUntil) setDeckMessage('Spotify API 額度暫時用完，晚點再回來。', false, true);
-    else setDeckMessage(`最近 ${settings.days} 天的新歌都滑完了！過幾天再來，或到設定加上風格關鍵字、放寬時間範圍。`, false, true);
+    else setDeckMessage(`最近 ${settings.days} 天的新歌都滑完了！過幾天再來，或到設定加上風格關鍵字、開啟「全站新發行」。`, false, true);
   }
   for (const id of ['skip-btn', 'like-btn', 'play-btn']) $(id).disabled = !top;
   $('undo-btn').disabled = !swiped.length;
@@ -664,7 +707,7 @@ function renderDrawer() {
   const top = arts.filter((a) => a.src === 'top' && a.w > 0).sort((x, y) => y.w - x.w).slice(0, 30);
   const muted = arts.filter(isMuted).slice(0, 20);
   const labels = Object.entries(model?.labels || {}).filter(([, l]) => l.w > 0).sort((x, y) => y[1].w - x[1].w).slice(0, 15);
-  const srcName = { artist: '常聽歌手的新作', liked: '收藏後延伸', collab: '合作作品', label: '廠牌', genre: '曲風', fresh: '全站新發行' };
+  const srcName = { artist: '常聽歌手的新作', liked: '收藏後延伸', playlist: '同歌單的新歌', collab: '合作作品', label: '廠牌', genre: '曲風', fresh: '全站新發行' };
   const srcs = Object.entries(model?.sources || {}).filter(([, s]) => s.l + s.s > 0);
   const chips = (list, cls = '') => `<div class="chips">${list.map((n) => `<span class="chip ${cls}">${esc(n)}</span>`).join('') || '<span class="hint">（還沒有資料）</span>'}</div>`;
   $('tab-taste').innerHTML = `
@@ -679,6 +722,7 @@ function renderDrawer() {
   $('set-autoplay').checked = settings.autoplay;
   $('set-playlist').checked = settings.playlist;
   $('set-genres').value = settings.genres;
+  $('set-fresh').checked = settings.fresh;
 }
 function saveSettings(restart) {
   store.set('settings', settings);
@@ -686,7 +730,7 @@ function saveSettings(restart) {
 }
 function restartDeck() {
   queue.length = 0;
-  Object.assign(session, { artistCursor: 0, collabCursor: 0, priority: [], labelsDone: new Set(), genreOffsets: {}, freshOffset: 0, exhausted: false, albumsQueued: new Set() });
+  Object.assign(session, newSession());
   render();
   fillDeck();
 }
@@ -716,6 +760,7 @@ function bindUI() {
   $('set-days').onchange = (e) => { settings.days = Number(e.target.value); saveSettings(true); };
   $('set-autoplay').onchange = (e) => { settings.autoplay = e.target.checked; saveSettings(false); };
   $('set-playlist').onchange = (e) => { settings.playlist = e.target.checked; saveSettings(false); };
+  $('set-fresh').onchange = (e) => { settings.fresh = e.target.checked; saveSettings(true); };
   $('set-genres').onchange = (e) => { settings.genres = e.target.value; saveSettings(true); };
   $('logout-btn').onclick = logout;
   $('reset-btn').onclick = () => {
